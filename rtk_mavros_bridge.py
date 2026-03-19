@@ -24,6 +24,7 @@ GPS_INPUT_IGNORE_FLAG_VEL_VERT = 16
 GPS_INPUT_IGNORE_FLAG_SPEED_ACCURACY = 32
 GPS_INPUT_IGNORE_FLAG_HORIZONTAL_ACCURACY = 64
 GPS_INPUT_IGNORE_FLAG_VERTICAL_ACCURACY = 128
+GPS_DOP_UNKNOWN = float(65535.0)
 
 GPS_EPOCH = datetime.datetime(1980, 1, 6, tzinfo=datetime.timezone.utc)
 
@@ -218,24 +219,29 @@ class RtkMavrosBridge:
         sentence_type = sentence[-3:]
 
         changed = False
+        nav_update = False
 
         with self._state_lock:
             now_mono = time.monotonic()
 
             if sentence_type == "GGA":
                 changed = self._parse_gga(fields) or changed
+                nav_update = True
                 self._state.last_gga_sentence = line
             elif sentence_type == "RMC":
                 changed = self._parse_rmc(fields) or changed
+                nav_update = True
             elif sentence_type == "GSA":
                 changed = self._parse_gsa(fields) or changed
+                nav_update = True
             elif sentence_type == "GSV":
                 changed = self._parse_gsv(fields) or changed
 
             if changed:
                 self._state.last_update_monotonic = now_mono
 
-        return changed
+        # Event-driven publish should only be triggered by navigation updates.
+        return changed and nav_update
 
     def _parse_gga(self, f: list) -> bool:
         # $GNGGA,hhmmss.ss,lat,N,lon,E,quality,sats,hdop,alt,M,...
@@ -251,7 +257,8 @@ class RtkMavrosBridge:
         hdop = self._safe_float(f[8])
         alt = self._safe_float(f[9])
 
-        self._state.fix_type = self._map_fix_type_from_gga_quality(quality, self._state.fix_type)
+        # Directly map current GGA quality to MAVLink GPS_INPUT fix_type.
+        self._state.fix_type = self._map_fix_type_from_gga_quality(quality)
         self._state.satellites_visible = max(0, sats)
 
         if hdop is not None:
@@ -371,13 +378,13 @@ class RtkMavrosBridge:
 
         if st.hdop is None:
             ignore_flags |= GPS_INPUT_IGNORE_FLAG_HDOP
-            hdop = float(65535.0)
+            hdop = GPS_DOP_UNKNOWN
         else:
             hdop = float(st.hdop)
 
         if st.vdop is None:
             ignore_flags |= GPS_INPUT_IGNORE_FLAG_VDOP
-            vdop = float(65535.0)
+            vdop = GPS_DOP_UNKNOWN
         else:
             vdop = float(st.vdop)
 
@@ -434,8 +441,13 @@ class RtkMavrosBridge:
             horiz_accuracy=float(horiz_acc),
             vert_accuracy=float(vert_acc),
             satellites_visible=int(max(0, st.satellites_visible)),
-            yaw=int(max(0, min(36000, self.yaw_cdeg))),
+            yaw=int(0 if self.yaw_cdeg < 0 else min(36000, self.yaw_cdeg)),
         )
+
+        # Safety check: this bridge must send GPS_INPUT (msg id 232).
+        if gps_msg.get_msgId() != 232:
+            rospy.logerr_throttle(2.0, "MAVLink message id mismatch: expected 232, got %s", str(gps_msg.get_msgId()))
+            return
 
         packet = gps_msg.pack(self._mav, force_mavlink1=False)
         ros_msg = self._packet_to_ros_mavlink(packet)
@@ -708,19 +720,19 @@ class RtkMavrosBridge:
         return out
 
     @staticmethod
-    def _map_fix_type_from_gga_quality(quality: int, current_fix: int) -> int:
+    def _map_fix_type_from_gga_quality(quality: int) -> int:
         # NMEA GGA quality: 0=invalid,1=GPS,2=DGPS,4=RTK fixed,5=RTK float,6=estimated
         if quality <= 0:
             return 1
         if quality == 1:
-            return max(current_fix, 3)
+            return 3
         if quality == 2:
-            return max(current_fix, 4)
+            return 4
         if quality in (4, 5):
             return 5
         if quality == 6:
-            return max(current_fix, 3)
-        return max(current_fix, 3)
+            return 3
+        return 3
 
     @staticmethod
     def _parse_rmc_datetime(time_str: str, date_str: str) -> Optional[datetime.datetime]:
