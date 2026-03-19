@@ -12,7 +12,7 @@ from typing import Optional, Tuple
 
 import rospy
 import serial
-from mavros_msgs.msg import Mavlink
+from mavros_msgs.msg import GPSINPUT, Mavlink
 from pymavlink.dialects.v20 import common as mavlink2
 
 
@@ -87,7 +87,8 @@ class RtkMavrosBridge:
         self.ntrip_send_gga = self._param_bool("~ntrip_send_gga", True)
         self.ntrip_gga_period_sec = float(rospy.get_param("~ntrip_gga_period_sec", 5.0))
 
-        self.pub = rospy.Publisher("/mavros/mavlink/to", Mavlink, queue_size=50)
+        # Publish standard GPS_INPUT fields; MAVROS gps_input plugin forwards to PX4.
+        self.pub = rospy.Publisher("/mavros/gps_input/gps_input", GPSINPUT, queue_size=50)
 
         self._mav = mavlink2.MAVLink(None)
         self._mav.srcSystem = self.mavlink_sysid
@@ -422,35 +423,27 @@ class RtkMavrosBridge:
 
         fix_type = max(1, min(5, int(st.fix_type)))
 
-        gps_msg = mavlink2.MAVLink_gps_input_message(
-            time_usec=int(time_usec),
-            gps_id=int(self.gps_id),
-            ignore_flags=int(ignore_flags),
-            time_week_ms=int(week_ms),
-            time_week=int(week),
-            fix_type=int(fix_type),
-            lat=int(lat_e7),
-            lon=int(lon_e7),
-            alt=float(alt_m),
-            hdop=float(hdop),
-            vdop=float(vdop),
-            vn=float(vn),
-            ve=float(ve),
-            vd=float(vd),
-            speed_accuracy=float(speed_acc),
-            horiz_accuracy=float(horiz_acc),
-            vert_accuracy=float(vert_acc),
-            satellites_visible=int(max(0, st.satellites_visible)),
-            yaw=int(0 if self.yaw_cdeg < 0 else min(36000, self.yaw_cdeg)),
-        )
+        ros_msg = GPSINPUT()
+        ros_msg.header.stamp = rospy.Time.now()
+        ros_msg.fix_type = int(fix_type)
+        ros_msg.gps_id = int(self.gps_id)
+        ros_msg.ignore_flags = int(ignore_flags)
+        ros_msg.time_week_ms = int(week_ms)
+        ros_msg.time_week = int(week)
+        ros_msg.lat = int(lat_e7)
+        ros_msg.lon = int(lon_e7)
+        ros_msg.alt = float(alt_m)
+        ros_msg.hdop = float(hdop)
+        ros_msg.vdop = float(vdop)
+        ros_msg.vn = float(vn)
+        ros_msg.ve = float(ve)
+        ros_msg.vd = float(vd)
+        ros_msg.speed_accuracy = float(speed_acc)
+        ros_msg.horiz_accuracy = float(horiz_acc)
+        ros_msg.vert_accuracy = float(vert_acc)
+        ros_msg.satellites_visible = int(max(0, st.satellites_visible))
+        ros_msg.yaw = int(0 if self.yaw_cdeg < 0 else min(36000, self.yaw_cdeg))
 
-        # Safety check: this bridge must send GPS_INPUT (msg id 232).
-        if gps_msg.get_msgId() != 232:
-            rospy.logerr_throttle(2.0, "MAVLink message id mismatch: expected 232, got %s", str(gps_msg.get_msgId()))
-            return
-
-        packet = gps_msg.pack(self._mav, force_mavlink1=False)
-        ros_msg = self._packet_to_ros_mavlink(packet)
         self.pub.publish(ros_msg)
         self._tx_gps_input_count += 1
 
